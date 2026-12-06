@@ -1,0 +1,693 @@
+name: build-apk
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Criar os arquivos do app
+        run: |
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = 'Kora'
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+          }
+          EOF
+          mkdir -p app
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.ksnexus.kora'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.ksnexus.kora'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_1_8
+                  targetCompatibility JavaVersion.VERSION_1_8
+              }
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:allowBackup="false"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="Kora"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/com/ksnexus/kora
+          cat > app/src/main/java/com/ksnexus/kora/MainActivity.java <<'EOF'
+          package com.ksnexus.kora;
+
+          import android.app.Activity;
+          import android.content.SharedPreferences;
+          import android.os.Bundle;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.BufferedReader;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+
+          /** Kora: janela de WebView com a interface em assets/kora.html; as respostas vêm da API do Gemini. */
+          public class MainActivity extends Activity {
+              private static final String BASE = "https://generativelanguage.googleapis.com/v1beta/";
+
+              private WebView web;
+              private SharedPreferences prefs;
+              private volatile boolean cancelled;
+              private volatile HttpURLConnection conn;
+              private volatile java.util.List<String> models;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  prefs = getSharedPreferences("kora", MODE_PRIVATE);
+                  web = new WebView(this);
+                  setContentView(web);
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  web.addJavascriptInterface(new Bridge(), "AndroidBridge");
+                  web.setWebViewClient(new WebViewClient());
+                  web.loadUrl("file:///android_asset/kora.html");
+              }
+
+              @Override
+              public void onBackPressed() {
+                  moveTaskToBack(true);
+              }
+
+              @Override
+              protected void onDestroy() {
+                  cancelled = true;
+                  if (web != null) web.destroy();
+                  super.onDestroy();
+              }
+
+              private final class Bridge {
+                  @JavascriptInterface
+                  public boolean hasKey() {
+                      return !prefs.getString("key", "").isEmpty();
+                  }
+
+                  @JavascriptInterface
+                  public void saveKey(String k) {
+                      prefs.edit().putString("key", k == null ? "" : k.trim()).apply();
+                      models = null;
+                  }
+
+                  @JavascriptInterface
+                  public void cancel() {
+                      cancelled = true;
+                      HttpURLConnection c = conn;
+                      if (c != null) c.disconnect();
+                  }
+
+                  @JavascriptInterface
+                  public void ask(final String msgsJson) {
+                      cancelled = false;
+                      new Thread(new Runnable() {
+                          @Override public void run() { stream(msgsJson); }
+                      }).start();
+                  }
+              }
+
+              private void js(final String code) {
+                  runOnUiThread(new Runnable() {
+                      @Override public void run() { web.evaluateJavascript(code, null); }
+                  });
+              }
+
+              private HttpURLConnection open(String url, String method, String key) throws IOException {
+                  HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                  c.setRequestMethod(method);
+                  c.setConnectTimeout(15000);
+                  c.setReadTimeout(90000);
+                  c.setRequestProperty("x-goog-api-key", key);
+                  c.setRequestProperty("Content-Type", "application/json");
+                  return c;
+              }
+
+              private String readAll(InputStream in) throws IOException {
+                  BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
+                  StringBuilder sb = new StringBuilder();
+                  String line;
+                  while ((line = r.readLine()) != null) sb.append(line).append('\n');
+                  r.close();
+                  return sb.toString();
+              }
+
+              private String errorText(HttpURLConnection c) {
+                  try {
+                      InputStream es = c.getErrorStream();
+                      if (es == null) return "";
+                      String raw = readAll(es).trim();
+                      try {
+                          JSONObject err = new JSONObject(raw).optJSONObject("error");
+                          if (err != null && err.optString("message").length() > 0) raw = err.optString("message");
+                      } catch (Exception ignored) { }
+                      return raw.length() > 220 ? raw.substring(0, 220) : raw;
+                  } catch (Exception e) {
+                      return "";
+                  }
+              }
+
+              /** Lista os modelos flash da própria API, do mais novo ao mais antigo (estáveis, depois preview, depois lite). */
+              private java.util.List<String> pickModels(String key) throws Exception {
+                  java.util.List<String> cached = models;
+                  if (cached != null && !cached.isEmpty()) return cached;
+                  HttpURLConnection c = open(BASE + "models?pageSize=200", "GET", key);
+                  int code = c.getResponseCode();
+                  if (code != 200) throw new IOException("models " + code);
+                  JSONArray ms = new JSONObject(readAll(c.getInputStream())).optJSONArray("models");
+                  java.util.ArrayList<String> stable = new java.util.ArrayList<String>();
+                  java.util.ArrayList<String> prev = new java.util.ArrayList<String>();
+                  java.util.ArrayList<String> lite = new java.util.ArrayList<String>();
+                  String[] skip = {"image", "tts", "audio", "live", "embed", "exp", "8b", "robotics", "computer"};
+                  for (int i = 0; ms != null && i < ms.length(); i++) {
+                      JSONObject m = ms.getJSONObject(i);
+                      String n = m.optString("name");
+                      if (!n.startsWith("models/gemini") || !n.contains("flash")) continue;
+                      boolean bad = false;
+                      for (String s : skip) if (n.contains(s)) bad = true;
+                      JSONArray meth = m.optJSONArray("supportedGenerationMethods");
+                      boolean ok = false;
+                      for (int k = 0; meth != null && k < meth.length(); k++) {
+                          if ("generateContent".equals(meth.optString(k))) ok = true;
+                      }
+                      if (bad || !ok) continue;
+                      if (n.contains("lite")) lite.add(n);
+                      else if (n.contains("preview")) prev.add(n);
+                      else stable.add(n);
+                  }
+                  java.util.Collections.sort(stable, java.util.Collections.<String>reverseOrder());
+                  java.util.Collections.sort(prev, java.util.Collections.<String>reverseOrder());
+                  java.util.Collections.sort(lite, java.util.Collections.<String>reverseOrder());
+                  java.util.ArrayList<String> all = new java.util.ArrayList<String>();
+                  all.addAll(stable);
+                  all.addAll(prev);
+                  all.addAll(lite);
+                  if (all.isEmpty()) throw new IOException("sem modelo");
+                  models = all;
+                  return all;
+              }
+
+              private void stream(String msgsJson) {
+                  String key = prefs.getString("key", "");
+                  if (key.isEmpty()) { js("onErr('no_key','')"); return; }
+                  try {
+                      java.util.List<String> list = pickModels(key);
+                      JSONArray in = new JSONArray(msgsJson);
+                      JSONArray contents = new JSONArray();
+                      for (int i = 0; i < in.length(); i++) {
+                          JSONObject m = in.getJSONObject(i);
+                          JSONObject c = new JSONObject();
+                          c.put("role", "assistant".equals(m.getString("role")) ? "model" : "user");
+                          c.put("parts", new JSONArray().put(new JSONObject().put("text", m.getString("content"))));
+                          contents.put(c);
+                      }
+                      byte[] payload = new JSONObject().put("contents", contents).toString().getBytes(StandardCharsets.UTF_8);
+                      HttpURLConnection c = null;
+                      int code = 0;
+                      String err = "";
+                      String used = null;
+                      for (int i = 0; i < list.size() && i < 5 && !cancelled; i++) {
+                          c = open(BASE + list.get(i) + ":streamGenerateContent?alt=sse", "POST", key);
+                          conn = c;
+                          c.setDoOutput(true);
+                          OutputStream os = c.getOutputStream();
+                          os.write(payload);
+                          os.close();
+                          code = c.getResponseCode();
+                          if (code == 200) { used = list.get(i); break; }
+                          err = errorText(c);
+                          c.disconnect();
+                          if (code != 429 && code != 404 && code != 500 && code != 503) break;
+                      }
+                      if (cancelled) return;
+                      if (code != 200 || used == null) {
+                          String kind = code == 429 ? "rate_limited" : (code == 400 || code == 401 || code == 403) ? "bad_key" : "http";
+                          js("onErr(" + JSONObject.quote(kind) + "," + JSONObject.quote(code + ": " + err) + ")");
+                          return;
+                      }
+                      if (!list.get(0).equals(used)) {
+                          java.util.ArrayList<String> reordered = new java.util.ArrayList<String>(list);
+                          reordered.remove(used);
+                          reordered.add(0, used);
+                          models = reordered;
+                      }
+                      BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8));
+                      StringBuilder all = new StringBuilder();
+                      String line;
+                      while (!cancelled && (line = r.readLine()) != null) {
+                          if (!line.startsWith("data:")) continue;
+                          String d = line.substring(5).trim();
+                          if (d.isEmpty()) continue;
+                          JSONArray cand = new JSONObject(d).optJSONArray("candidates");
+                          if (cand == null || cand.length() == 0) continue;
+                          JSONObject content = cand.getJSONObject(0).optJSONObject("content");
+                          if (content == null) continue;
+                          JSONArray parts = content.optJSONArray("parts");
+                          if (parts == null) continue;
+                          for (int k = 0; k < parts.length(); k++) all.append(parts.getJSONObject(k).optString("text", ""));
+                          js("onChunk(" + JSONObject.quote(all.toString()) + ")");
+                      }
+                      r.close();
+                      if (!cancelled) js("onDone(" + JSONObject.quote(all.toString()) + ")");
+                  } catch (Exception e) {
+                      if (!cancelled) {
+                          String msg = String.valueOf(e.getMessage());
+                          js("onErr('" + (msg.startsWith("models 4") ? "bad_key" : "net") + "','')");
+                      }
+                  } finally {
+                      conn = null;
+                  }
+              }
+          }
+          EOF
+          mkdir -p app/src/main/assets
+          cat > app/src/main/assets/kora.html <<'EOF'
+          <!doctype html>
+          <html lang="pt-BR"><head><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+          <title>Kora</title>
+          <style>
+          :root{--bg:#F4F1EA;--sf:#fff;--tx:#111;--mu:#8A8A82;--ln:rgba(17,17,17,.1);--ac:#C6F135;--al:#E8644A;--sp:cubic-bezier(.34,1.56,.64,1);box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+          @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#111;--sf:#1A1A1A;--tx:#F4F1EA;--ln:rgba(244,241,234,.12)}}
+          :root[data-theme="dark"]{--bg:#111;--sf:#1A1A1A;--tx:#F4F1EA;--ln:rgba(244,241,234,.12)}
+          [hidden]{display:none!important}
+          *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+          html,body{height:100%;margin:0;background:var(--bg);color:var(--tx);font:16px/1.6 -apple-system,BlinkMacSystemFont,"SF Pro Text",Roboto,Inter,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+          #app{height:100%;max-width:720px;margin:0 auto;display:flex;flex-direction:column}
+          header{display:flex;align-items:center;gap:10px;padding:12px 20px 4px;font-weight:600;font-size:19px}
+          header svg{width:30px;height:30px}
+          .view{display:none;flex:1;min-height:0;flex-direction:column}.view.on{display:flex;animation:in .42s var(--sp)}
+          @keyframes in{from{opacity:0;transform:translateY(10px) scale(.985)}}
+          .scroll{flex:1;overflow-y:auto;padding:8px 20px 16px;display:flex;flex-direction:column;gap:18px}
+          .home{margin:auto 0;display:flex;flex-direction:column;gap:20px}
+          .home h1{font-size:30px;line-height:1.15;margin:0;font-weight:600;letter-spacing:-.02em}
+          .home p{margin:6px 0 0;color:var(--mu)}
+          .cards{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+          .card{background:var(--sf);border:1px solid var(--ln);border-radius:24px;padding:14px 12px;text-align:left;color:var(--tx);font:inherit;cursor:pointer;transition:transform .3s var(--sp)}
+          .card:active{transform:scale(.95)}.card b{display:block;font-weight:600}.card span{font-size:13px;color:var(--mu);line-height:1.3;display:block;margin-top:2px}
+          .u{align-self:flex-end;max-width:86%;background:var(--sf);border:1px solid var(--ln);border-radius:22px;padding:9px 16px;white-space:pre-wrap;word-break:break-word;animation:in .35s var(--sp)}
+          .a{word-break:break-word;animation:in .35s var(--sp)}.a p{margin:0 0 .8em}.a ul,.a ol{margin:0 0 .8em;padding-left:1.3em}.a h4{margin:.6em 0 .3em;font-size:17px}
+          .a code{background:var(--sf);border:1px solid var(--ln);border-radius:6px;padding:1px 5px;font-size:14px}
+          .a pre{background:var(--sf);border:1px solid var(--ln);border-radius:16px;padding:12px 14px;overflow-x:auto;margin:0 0 .8em}.a pre code{border:0;padding:0}
+          .act{display:flex;gap:16px;margin-top:2px}.act button{background:none;border:0;color:var(--mu);font:inherit;font-size:14px;padding:6px 0;cursor:pointer}
+          .pulse{width:12px;height:12px;border-radius:50%;background:var(--ac);animation:pl 1s ease-in-out infinite}
+          @keyframes pl{50%{transform:scale(1.6);opacity:.5}}
+          .bar{padding:6px 16px 4px}
+          .pill{display:flex;align-items:flex-end;gap:6px;background:var(--sf);border:1px solid var(--ln);border-radius:28px;padding:6px 6px 6px 18px;box-shadow:0 6px 24px rgba(0,0,0,.06)}
+          .pill textarea{flex:1;border:0;outline:0;background:none;color:var(--tx);font:inherit;resize:none;max-height:140px;padding:8px 0;line-height:1.4}
+          .ib{width:40px;height:40px;border-radius:50%;border:0;background:none;color:var(--mu);display:grid;place-items:center;cursor:pointer;flex:none;transition:transform .3s var(--sp)}
+          .ib:active{transform:scale(.88)}.ib svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+          .ib.send{background:var(--ac);color:#111}.ib.rec{color:var(--al)}
+          .tabs{display:flex;gap:4px;margin:6px auto 10px;padding:5px;border-radius:30px;background:var(--sf);border:1px solid var(--ln);box-shadow:0 8px 28px rgba(0,0,0,.08)}
+          .tabs button{border:0;background:none;color:var(--mu);font:inherit;font-size:15px;padding:9px 18px;border-radius:24px;cursor:pointer;transition:all .3s var(--sp)}
+          .tabs button.on{background:var(--tx);color:var(--bg);font-weight:600}
+          .grp{background:var(--sf);border:1px solid var(--ln);border-radius:24px;padding:6px 18px}
+          .row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid var(--ln)}.row:last-child{border:0}
+          .row.col{flex-direction:column;align-items:stretch;gap:4px}.sl{display:flex;justify-content:space-between;color:var(--mu);font-size:13px}
+          input[type=range]{width:100%;accent-color:#7da10f}
+          .seg{display:flex;gap:4px}.seg button,.btn{border:1px solid var(--ln);background:none;color:var(--tx);font:inherit;font-size:14px;padding:7px 14px;border-radius:20px;cursor:pointer}
+          .seg button.on{background:var(--ac);color:#111;border-color:var(--ac)}.btn.warn{color:var(--al)}
+          .item{background:var(--sf);border:1px solid var(--ln);border-radius:24px;padding:14px 18px;display:flex;justify-content:space-between;gap:10px;cursor:pointer}
+          .item small{color:var(--mu);display:block}.item .t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+          .mu{color:var(--mu);font-size:13px;margin:0}.empty{color:var(--mu);text-align:center;margin:auto}
+          #toast{position:fixed;left:50%;bottom:110px;transform:translateX(-50%);background:var(--tx);color:var(--bg);padding:10px 18px;border-radius:22px;font-size:14px;opacity:0;pointer-events:none;transition:opacity .3s}#toast.on{opacity:1}
+          input[type=password]{width:100%;padding:10px 14px;border-radius:16px;border:1px solid var(--ln);background:var(--bg);color:var(--tx);font:inherit}
+          @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+          </style></head><body>
+          <div id="app">
+          <header><img src="icon.png" alt="" width="30" height="30" style="border-radius:8px">Kora<button class="btn" id="zb" style="margin-left:auto">Normal</button></header>
+
+          <section class="view on" id="v-chat">
+           <div class="scroll" id="msgs"></div>
+           <div class="bar"><div class="pill">
+            <textarea id="ta" rows="1" placeholder="Pergunte qualquer coisa"></textarea>
+            <button class="ib" id="mic" hidden aria-label="Ditar"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
+            <button class="ib send" id="go" aria-label="Enviar"></button>
+           </div></div>
+          </section>
+
+          <section class="view" id="v-lib"><div class="scroll" id="lib"></div></section>
+
+          <section class="view" id="v-set"><div class="scroll">
+           <div class="grp"><div class="row"><span>Tema</span><div class="seg" id="theme"><button data-t="auto">Auto</button><button data-t="light">Claro</button><button data-t="dark">Escuro</button></div></div></div>
+           <div class="grp">
+            <div class="row col"><div class="sl"><span>Direto</span><span>Detalhado</span></div><input type="range" min="0" max="100" data-i="0" aria-label="Direto ou detalhado"></div>
+            <div class="row col"><div class="sl"><span>Formal</span><span>Casual</span></div><input type="range" min="0" max="100" data-i="1" aria-label="Formal ou casual"></div>
+            <div class="row col"><div class="sl"><span>Curto</span><span>Completo</span></div><input type="range" min="0" max="100" data-i="2" aria-label="Curto ou completo"></div>
+           </div>
+           <div class="grp"><div class="row col"><span>Chave do Gemini</span><input id="gk" type="password" placeholder="Cole a chave aqui" autocomplete="off"><div style="display:flex;gap:10px;align-items:center"><button class="btn" id="gs">Salvar</button><span class="mu" id="gst"></span></div></div></div>
+           <div class="grp"><div class="row"><span>Apagar todas as conversas</span><button class="btn warn" id="wipe">Apagar</button></div></div>
+           <p class="mu">As conversas e a chave ficam só neste celular. O Kora usa o Gemini, do Google; no plano grátis o Google pode usar o que você escreve para melhorar os produtos dele. Esta versão não pesquisa na web.</p>
+          </div></section>
+
+          <nav class="tabs"><button class="on" data-v="chat">Conversar</button><button data-v="lib">Biblioteca</button><button data-v="set">Ajustes</button></nav>
+          </div>
+          <div id="toast"></div>
+          <script>
+          const $=s=>document.querySelector(s);
+          const ls={get(k,d){try{const v=localStorage.getItem(k);return v?JSON.parse(v):d}catch(e){return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
+          let convs=ls.get('kora.c',[]),cfg=ls.get('kora.s',{theme:'auto',tone:[50,50,50]}),cur=null,sample=null,ctl=null,busy=false,listening=false,base='';
+          if(!Array.isArray(convs))convs=[];if(!cfg||!Array.isArray(cfg.tone))cfg={theme:'auto',tone:[50,50,50]};
+          const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+          const SEND='<svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>',STOP='<svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg>';
+          function toast(t){const e=$('#toast');e.textContent=t;e.classList.add('on');setTimeout(()=>e.classList.remove('on'),2200)}
+          function buzz(){try{navigator.vibrate&&navigator.vibrate(8)}catch(e){}}
+          function save(){ls.set('kora.c',convs.slice(0,60));ls.set('kora.s',cfg)}
+          function theme(){const r=document.documentElement;cfg.theme==='auto'?r.removeAttribute('data-theme'):r.dataset.theme=cfg.theme;document.querySelectorAll('#theme button').forEach(b=>b.classList.toggle('on',b.dataset.t===cfg.theme))}
+          function md(s){return String(s).split('```').map((p,i)=>{if(i%2){const n=p.indexOf('\n');return '<pre><code>'+esc(p.slice(n>-1?n+1:0))+'</code></pre>'}
+           const h=esc(p).replace(/`([^`\n]+)`/g,'<code>$1</code>').replace(/\*\*([^*\n]+)\*\*/g,'<b>$1</b>');
+           return h.split(/\n{2,}/).filter(b=>b.trim()).map(b=>{const L=b.split('\n');
+            if(L.every(l=>/^\s*[-*] /.test(l)))return '<ul>'+L.map(l=>'<li>'+l.replace(/^\s*[-*] /,'')+'</li>').join('')+'</ul>';
+            if(L.every(l=>/^\s*\d+\. /.test(l)))return '<ol>'+L.map(l=>'<li>'+l.replace(/^\s*\d+\. /,'')+'</li>').join('')+'</ol>';
+            const m=b.match(/^#{1,3} (.*)$/);if(m&&L.length===1)return '<h4>'+m[1]+'</h4>';
+            return '<p>'+b.replace(/\n/g,'<br>')+'</p>'}).join('')}).join('')}
+          function sys(){const t=cfg.tone,d=(v,a,b)=>v<34?a:v>66?b:'';
+           return ['Você é o Kora, um assistente de IA direto, honesto, caloroso e curioso.','Responda em português do Brasil, a menos que a pessoa escreva em outro idioma.','Admita quando não souber, não invente fontes nem dados e só pergunte quando for realmente necessário.','Você não tem acesso à internet nesta conversa; diga isso se pedirem informação em tempo real.','Use markdown simples.',d(t[0],'Seja muito direto.','Seja detalhado.'),d(t[1],'Use um tom formal.','Use um tom casual e leve.'),d(t[2],'Responda de forma curta.','Responda de forma completa e aprofundada.')].concat(cfg.mode==='zueiro'?['MODO ZUEIRO (a pessoa escolheu isso): fale como um amigo da resenha, engraçado e zoeiro, com gírias brasileiras, ironia e piadas; pode soltar palavrão de vez em quando, sem exagerar. Brinque com situações, nunca com raça, gênero, orientação, religião, deficiência ou aparência. Se o assunto for sério (saúde, crise, luto, perigo, dinheiro importante), fique sério e acolhedor, sem piada.']:[]).filter(Boolean).join(' ')}
+          function setBtn(){const g=$('#go');g.innerHTML=busy?STOP:SEND;g.setAttribute('aria-label',busy?'Parar':'Enviar')}
+          function greet(){const h=new Date().getHours();return h<5?'Boa madrugada':h<12?'Bom dia':h<18?'Boa tarde':'Boa noite'}
+          function render(){const box=$('#msgs');box.textContent='';
+           if(!cur||!cur.msgs.length){const d=document.createElement('div');d.className='home';
+            d.innerHTML='<div><h1>'+greet()+'.<br>Em que posso ajudar?</h1><p>Escolha um atalho ou escreva embaixo.</p></div><div class="cards"><button class="card" data-p="Me ajude a escrever "><b>Escrever</b><span>um texto ou e-mail</span></button><button class="card" data-p="Analise isto: "><b>Analisar</b><span>um texto ou ideia</span></button><button class="card" data-p="Me explique "><b>Pesquisar</b><span>entender um tema</span></button></div>';
+            box.appendChild(d);return}
+           cur.msgs.forEach((m,i)=>{const e=document.createElement('div');
+            if(m.r==='u'){e.className='u';e.textContent=m.t;box.appendChild(e);return}
+            e.className='a';
+            if(!m.t&&busy&&i===cur.msgs.length-1){e.innerHTML='<div class="pulse"></div>'}else e.innerHTML=md(m.t);
+            box.appendChild(e);
+            if(m.t&&!(busy&&i===cur.msgs.length-1)){const a=document.createElement('div');a.className='act';
+             const c=document.createElement('button');c.textContent='Copiar';c.onclick=()=>{try{navigator.clipboard.writeText(m.t).then(()=>toast('Copiado'))}catch(x){toast('Não deu para copiar')}};a.appendChild(c);
+             if(i===cur.msgs.length-1){const r=document.createElement('button');r.textContent='Regenerar';r.onclick=()=>{cur.msgs[i].t='';save();render();run()};a.appendChild(r)}
+             box.appendChild(a)}});
+           box.scrollTop=box.scrollHeight}
+          function lastEl(){const l=$('#msgs').querySelectorAll('.a');return l[l.length-1]}
+          async function run(){busy=true;setBtn();ctl=new AbortController();render();
+           const a=cur.msgs[cur.msgs.length-1];
+           const m=cur.msgs.slice(0,-1).map((x,i)=>({role:x.r==='u'?'user':'assistant',content:(i===0?'[Instruções]\n'+sys()+'\n\n[Conversa]\n':'')+x.t}));
+           try{const r=await sample(m,{cache:false,signal:ctl.signal,onText:({text})=>{a.t=text;const e=lastEl(),box=$('#msgs');if(e){const near=box.scrollHeight-box.scrollTop-box.clientHeight<80;e.innerHTML=md(text);if(near)box.scrollTop=box.scrollHeight}}});
+            if(r&&r.text)a.t=r.text}
+           catch(e){if(!(ctl&&ctl.signal.aborted)){a.t=a.t||(e&&e.code==='no_key'?'Cole a sua chave do Gemini em Ajustes para eu poder responder.':e&&e.code==='bad_key'?'O Gemini recusou a chave. Confira ela em Ajustes.':e&&e.code==='net'?'Sem internet ou o Gemini não respondeu.':e&&e.code==='rate_limited'?'O Gemini recusou por limite de uso. Espere um pouco e toque em Regenerar.'+(e.message?' ('+String(e.message).slice(0,220)+')':''):'Não consegui responder agora. Toque em Regenerar.'+(e&&e.message?' ('+String(e.message).slice(0,220)+')':''))}}
+           busy=false;ctl=null;if(!a.t)a.t='Resposta interrompida.';save();setBtn();render();buzz()}
+          function send(text){text=text.trim();if(busy||!text)return;
+           if(!sample){toast('A IA não está disponível aqui.');return}
+           if(!cur){cur={id:Date.now(),title:text.slice(0,48),msgs:[],ts:Date.now()};convs.unshift(cur)}
+           cur.msgs.push({r:'u',t:text},{r:'a',t:''});$('#ta').value='';grow();buzz();run()}
+          function grow(){const t=$('#ta');t.style.height='auto';t.style.height=Math.min(t.scrollHeight,140)+'px'}
+          function lib(){const b=$('#lib');b.textContent='';
+           const n=document.createElement('button');n.className='btn';n.textContent='Nova conversa';n.onclick=()=>{cur=null;tab('chat');render()};b.appendChild(n);
+           if(!convs.length){const e=document.createElement('p');e.className='empty';e.textContent='Suas conversas aparecem aqui.';b.appendChild(e)}
+           convs.forEach(c=>{const d=document.createElement('div');d.className='item';
+            const l=document.createElement('div');l.style.minWidth='0';const t=document.createElement('div');t.className='t';t.textContent=c.title||'Conversa';
+            const s=document.createElement('small');s.textContent=new Date(c.ts).toLocaleDateString('pt-BR');l.append(t,s);
+            const x=document.createElement('button');x.className='btn warn';x.textContent='Apagar';
+            x.onclick=ev=>{ev.stopPropagation();convs=convs.filter(k=>k!==c);if(cur===c)cur=null;save();lib()};
+            d.onclick=()=>{if(busy)return;cur=c;tab('chat');render()};d.append(l,x);b.appendChild(d)})}
+          function tab(v){document.querySelectorAll('.view').forEach(e=>e.classList.toggle('on',e.id==='v-'+v));document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('on',b.dataset.v===v));if(v==='lib')lib();if(v==='chat')render()}
+          document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{buzz();tab(b.dataset.v)});
+          document.querySelectorAll('#theme button').forEach(b=>b.onclick=()=>{cfg.theme=b.dataset.t;theme();save()});
+          document.querySelectorAll('input[type=range]').forEach(r=>{r.value=cfg.tone[+r.dataset.i]??50;r.oninput=()=>{cfg.tone[+r.dataset.i]=+r.value;save()}});
+          $('#wipe').onclick=()=>{if($('#wipe').dataset.ok){convs=[];cur=null;save();$('#wipe').textContent='Apagar';delete $('#wipe').dataset.ok;toast('Conversas apagadas')}else{$('#wipe').dataset.ok=1;$('#wipe').textContent='Confirmar';setTimeout(()=>{$('#wipe').textContent='Apagar';delete $('#wipe').dataset.ok},3000)}};
+          $('#msgs').onclick=e=>{const c=e.target.closest('.card');if(c){$('#ta').value=c.dataset.p;$('#ta').focus();grow()}};
+          $('#ta').oninput=grow;
+          $('#ta').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();send($('#ta').value)}};
+          $('#go').onclick=()=>{if(busy){ctl&&ctl.abort();return}send($('#ta').value)};
+          theme();setBtn();render();
+          const AB=window.AndroidBridge;let cb=null;
+          window.onChunk=t=>{if(cb&&cb.onText)cb.onText({text:t})};
+          window.onDone=t=>{if(cb){const c=cb;cb=null;c.res({text:t})}};
+          window.onErr=(c,m)=>{if(cb){const k=cb;cb=null;k.rej({code:c,message:m})}};
+          sample=(msgs,o)=>new Promise((res,rej)=>{if(!AB){rej({code:'net'});return}cb={res,rej,onText:o&&o.onText};
+           if(o&&o.signal)o.signal.addEventListener('abort',()=>{try{AB.cancel()}catch(e){}cb=null;rej({code:'aborted'})});AB.ask(JSON.stringify(msgs))});
+          function kst(){$('#gst').textContent=AB&&AB.hasKey()?'Chave salva neste celular.':'Sem chave ainda.'}
+          $('#gs').onclick=()=>{const v=$('#gk').value.trim();if(!AB){toast('Só funciona no app.');return}if(!v){toast('Cole a chave primeiro.');return}AB.saveKey(v);$('#gk').value='';kst();toast('Chave salva')};
+          function zlabel(){$('#zb').textContent=cfg.mode==='zueiro'?'Zueiro 😎':'Normal'}
+          let zc=0;$('#zb').onclick=()=>{if(cfg.mode==='zueiro'){cfg.mode='normal';save();zlabel();toast('Modo normal');return}
+           if(Date.now()-zc<3000){cfg.mode='zueiro';save();zlabel();toast('Modo Zueiro ligado')}else{zc=Date.now();toast('O modo Zueiro tem palavrão (18+). Toque de novo para ligar.')}};
+          kst();zlabel();
+          const C=window.claude;
+          if(C&&C.use){
+           C.use('sample').then(s=>{sample=s;if(!s)toast('A IA não está disponível aqui.')}).catch(()=>{});
+           C.use('dictation').then(d=>{if(!d)return;const m=$('#mic');m.hidden=false;
+            d.onPartial(({text})=>{$('#ta').value=base+text;grow()});d.onFinal(({text})=>{base+=text+' ';$('#ta').value=base;grow()});
+            d.onState(({state})=>{listening=state==='listening';m.classList.toggle('rec',listening)});
+            m.onclick=()=>{if(listening){d.stop().catch(()=>{})}else{base=$('#ta').value?$('#ta').value+' ':'';d.start().catch(()=>{})}}}).catch(()=>{});
+          }
+          </script></body></html>
+          EOF
+          mkdir -p app/src/main/assets
+          base64 -d > app/src/main/assets/icon.png <<'EOF'
+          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
+          rkJggg==
+          EOF
+          mkdir -p app/src/main/res/mipmap-xxxhdpi
+          base64 -d > app/src/main/res/mipmap-xxxhdpi/ic_launcher.png <<'EOF'
+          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
+          EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+      - name: Aceitar licencas do SDK
+        run: yes | sdkmanager --licenses > /dev/null || true
+      - name: Compilar
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kora-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
